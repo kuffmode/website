@@ -1,8 +1,6 @@
 /* =============================================================
    Kayson Fakhar — Brand Tokens
    Colors, type, and semantic styles.
-   The site reads like a risograph zine: black ink on paper,
-   magenta + cyan halftone print accents, sharp corners.
    ============================================================= */
 
 /* ---------- Fonts ---------- */
@@ -21,8 +19,8 @@
 
 /* ---------- Tokens ---------- */
 :root {
-  /* Color — base (Warm uncoated Munken / Riso zine stock) */
-  --color-paper:       #FBF9F3;
+  /* Color — base */
+  --color-paper:       #FAF9F5;
   --color-paper-cream: #F4EFE4;
   --color-ink:         rgba(24, 24, 26, 0.88);
   --color-ink-pure:    #18181A;
@@ -30,10 +28,10 @@
   --color-muted:       #76736B;
   --color-hairline:    rgba(24, 24, 26, 0.22);
 
-  /* Color — print process accents (Riso Kagaku soy inks) */
-  --color-riso-magenta: #F53A61;   /* Hot Pink / Crimson drum — primary accent / link */
-  --color-riso-cyan:    #0078BF;   /* Medium Print Blue drum — secondary accent / link */
-  --color-riso-yellow:  #FFB511;   /* Sunflower Gold drum — active / perturb accent */
+  /* Color — accents */
+  --color-accent: #F53A61;   /* Hot Pink — primary accent / link */
+  --color-blue:    #0078BF;   /* Blue — secondary accent / link */
+  --color-gold:  #FFB511;   /* Gold — active / perturb accent */
 
   /* Semantic color */
   --bg:           var(--color-paper);
@@ -41,11 +39,11 @@
   --fg1:          var(--color-ink);          /* default body */
   --fg2:          var(--color-muted);        /* muted/captions */
   --fg-display:   var(--color-ink-pure);     /* hero headlines */
-  --link:         var(--color-riso-magenta); /* primary inline link */
-  --link-alt:     var(--color-riso-cyan);    /* secondary link */
+  --link:         var(--color-accent); /* primary inline link */
+  --link-alt:     var(--color-blue);    /* secondary link */
   --hover:        var(--color-ink-pure);     /* hover darkens to pure black */
   --rule:         var(--color-hairline);
-  --selection:    var(--color-riso-magenta);
+  --selection:    var(--color-accent);
 
   /* Blog post metadata box */
   --color-metadata-bg: rgba(245, 58, 97, 0.03);
@@ -148,12 +146,12 @@ h3, .subhead {
   margin: 0 0 var(--space-3);
 }
 
-/* ▦ halftone-square bullet preceding bold subheads */
+/* ● Round bullet preceding bold subheads */
 h3::before, .subhead::before {
-  content: "▦";
+  content: "●";
   display: inline-block;
   margin-right: 0.5em;
-  color: var(--color-riso-magenta);
+  color: var(--color-accent);
   font-size: 0.85em;
   transform: translateY(-0.05em);
 }
@@ -215,8 +213,8 @@ hr {
 }
 .btn:hover { background: var(--color-ink); color: var(--color-paper); }
 .btn:active { transform: translateY(1px); }
-.btn--accent { color: var(--color-riso-magenta); }
-.btn--accent:hover { background: var(--color-riso-magenta); color: var(--color-paper); border-color: var(--color-riso-magenta); }
+.btn--accent { color: var(--color-accent); }
+.btn--accent:hover { background: var(--color-accent); color: var(--color-paper); border-color: var(--color-accent); }
 
 ul.zine-list { list-style: none; padding-left: 0; }
 ul.zine-list li {
@@ -225,10 +223,10 @@ ul.zine-list li {
   margin-bottom: var(--space-2);
 }
 ul.zine-list li::before {
-  content: "▦";
+  content: "●";
   position: absolute;
   left: 0;
-  color: var(--color-riso-magenta);
+  color: var(--color-accent);
   font-size: 0.9em;
 }
 

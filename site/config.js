@@ -7,36 +7,37 @@ window.SITE_CONFIG = {
 
   // ── Graph defaults (initial values before user interacts) ──────
   defaults: {
-    nodeCount: 13,        // total nodes in the network (including fillers)
+    nodeCount: 13,        // requested count, raised to include all linked destinations
     density: 0.3,       // edge density: 0 = sparse, 1 = dense
     zoom: 0.7,       // camera zoom multiplier
     speed: 1,       // idle spin speed multiplier
-    layout: "random",  // "random" | "spring" | "spherical" | "kamada-kawai"
+    layout: "distributed",  // "distributed" | "random" | "spring" | "spherical" | "kamada-kawai"
     curveStrength: 0,         // edge curvature toward center: 0 = straight, 1 = max curve
     mode: "light",   // color mode: "light" | "cream" | "dark"
     grain: 0,        // CSS page grain overlay opacity: 0–100 (0 = use in-render ISO 800 film grain)
     blogAsNodes: false,     // show blog posts as clickable graph nodes
   },
 
-  // ── Depth-of-field & optical film look (50mm f/1.8, ISO 800) ─────
+  // ── Fixed front focus and circular aperture ───────────────────
   dof: {
-    focus: 520,             // focal plane distance from camera (world units); front of graph sits razor sharp
-    focusRange: 520,        // distance beyond focus where blur reaches maxBlur (hyperbolic thin-lens CoC)
-    maxBlur: 18,            // max circular aperture bokeh radius in screen pixels
-    renderScale: 2,         // supersamples the capture to kill jagged edges (1 = off; clamped to 2)
-    bokehRing: 0,        // subtle 50mm f/1.8 spherical-aberration bokeh rim character (0 = flat disc)
-    chromaticAberration: 0, // subtle lateral glass CA at frame corners (px; 0 = off)
-    vignette: 0.8,         // natural f/1.8 cos^4 corner falloff (automatically gentled on light backgrounds)
-    grain: 0.085,           // ISO 800 film grain intensity (H&D midtone-weighted; 0 = off)
-    grainSize: 0.5,        // physical silver-halide clump size in CSS pixels
-    grainChroma: 0.22,      // colour-film dye-cloud channel separation (0 = B&W, ~0.22 = colour 800)
-    grainFps: 24,           // film-gate grain cadence in fps (0 = static still frame)
+    focus: 540,            // distance from camera, everything closer stays sharp
+    fStop: 1.4,            // smaller number = stronger background blur
+    focalLength: 50,       // virtual lens in scene units, used to size the pupil
+    maxBlur: 16,           // aperture radius limit in CSS pixels
+    renderScale: 1.5,      // supersampling (1–2)
+    vignette: 0.05,
+    pageGrain: 0.06,        // texture on the reading panel (0–1)
+    grain: 0.070,           // ISO 800 film grain intensity (H&D midtone-weighted; 0 = off)
+    grainSize: 0.85,        // physical silver-halide clump size in CSS pixels
+    grainChroma: 0,      // colour-film dye-cloud channel separation (0 = B&W, ~0.22 = colour 800)
+    grainFps: 0,           // film-gate grain cadence in fps (0 = static still frame)
   },
 
   // ── Scene / camera ─────────────────────────────────────────────
   scene: {
-    fogNear: 500,           // distance where fog begins (world units)
-    fogFar: 1000,          // distance where fog is fully opaque
+    fogNear: 760,           // distance where fog begins (world units)
+    fogFar: 1600,          // distance where fog is fully opaque
+    fitPortrait: true,      // frame the graph by the shorter viewport dimension
     cameraZ: 800,           // camera distance from origin
     cameraFov: 45,            // base field-of-view in degrees (before zoom)
     cameraNear: 10,           // near clipping plane
@@ -46,17 +47,32 @@ window.SITE_CONFIG = {
 
   // ── Node appearance ────────────────────────────────────────────
   nodes: {
-    baseRadius: 26.4, // base node diameter in world units (12 × 2.2)
-    hoverScale: 1.45, // scale multiplier when hovering a node
+    baseRadius: 64, // base node diameter in world units
     fillerScale: 0.78, // scale multiplier for filler (non-clickable) nodes
-    shading: 0.3,      // matte lighting on nodes & edges (0 = flat, 1 = strong) — sells them as solid objects
-    edgeThickness: 2.2,  // edge tube radius (normal edges) — thin tubes dissolve under the frost blur
-    hoverEdgeThickness: 2,  // edge tube radius (hovered edge in cut mode)
+    meridians: 4,        // great circles through the poles (integer)
+    parallels: 8,        // latitude divisions from pole to pole (integer)
+    lineWidth: 1.0,     // grid stroke in CSS pixels
+    gridOpacity: 0.68,   // grid contrast relative to the outline
+    hoverTint: 0.15,     // accent wash inside selected sphere
+    highlightLinks: true,
+    shading: 0.95,       // tube highlight strength (0–1)
+    edgeThickness: 4.4,  // edge tube radius (normal edges) — thin tubes dissolve under the frost blur
+  },
+
+  motion: {
+    hoverMs: 55,        // hover tint easing time constant
+    kickDistance: 10,   // world units, set to 0 to disable
+    kickMs: 380,        // time for one damped bounce
+    linkMs: 130,       // text hover transition
+    linkLift: 1.5,      // CSS pixels
   },
 
   // ── Layout tuning ──────────────────────────────────────────────
   layout: {
-    sphereRadius: 280,     // radius for spherical/fibonacci layout
+    panelClearance: 245,   // desktop space for controls in CSS pixels (0 = centred)
+    nodeGap: 14,          // projected spacing in world units at graph centre (-1 disables)
+    radialVariation: 0.62, // pull some nodes into the interior (0 = shell, 1 = full depth)
+    sphereRadius: 324,     // radius for distributed and spherical layouts
     springIdealDist: 200,     // ideal edge length for spring & Kamada-Kawai
     springIters: 220,     // iteration count for spring relaxation
     kkIters: 200,     // iteration count for Kamada-Kawai stress minimization

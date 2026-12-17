@@ -1,6 +1,6 @@
 /* 3D node-graph landing.
    Features: drag-individual-nodes, drag-empty-space-rotates, click=>focus,
-   zoom (wheel), 4 layout types, blog posts as nodes, "aside" mini-mode.
+   zoom (wheel), 5 layout types, blog posts as nodes, "aside" mini-mode.
    Now also: SER perturbation model + scissors/cut mode.
    All tunable constants live in config.js (window.SITE_CONFIG).
 */
@@ -11,13 +11,9 @@ const CFG_DOF    = CFG.dof    || {};
 const CFG_SCENE  = CFG.scene  || {};
 const CFG_NODES  = CFG.nodes  || {};
 const CFG_LAYOUT = CFG.layout || {};
+const MOTION = CFG.motion || {};
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 const CFG_IDLE   = CFG.idle   || {};
-const RISO       = window.RISO_CONFIG || {};
-const RISO_INKS  = RISO.inks || {};
-const RISO_REG   = RISO.registration || {};
-const RISO_HALF  = RISO.halftone || {};
-const RISO_INK   = RISO.ink || {};
-const RISO_PAPER = RISO.paper || {};
 
 const PAGES = [
   { id: "about",    label: "about",              href: "about",    clickable: true, kind: "page" },
@@ -98,19 +94,70 @@ function layoutRandom(items) {
   }));
 }
 
-function layoutSpherical(items) {
+function layoutSpherical(items, distributed = false) {
   // Fibonacci sphere — even spacing on a shell
   const N = items.length;
   return items.map((n, i) => {
     const phi = Math.acos(1 - 2 * (i + 0.5) / N);
     const theta = Math.PI * (1 + Math.sqrt(5)) * i;
-    const r = CFG_LAYOUT.sphereRadius ?? 280;
+    // Interleave a few deeper nodes to break up the shell without random clusters.
+    const depth = distributed ? (CFG_LAYOUT.radialVariation ?? 0.6) : 0;
+    const fraction = ((i + 1) * Math.sqrt(2)) % 1;
+    const r = (CFG_LAYOUT.sphereRadius ?? 324) * (1 - depth * fraction ** 3);
     return {
       ...n,
       x: r * Math.sin(phi) * Math.cos(theta),
       y: r * Math.sin(phi) * Math.sin(theta),
       z: r * Math.cos(phi),
     };
+  });
+}
+
+function nodeDiameter(node) {
+  return (CFG_NODES.baseRadius ?? 64) * (node.clickable ? 1 : (CFG_NODES.fillerScale ?? 0.78));
+}
+
+// Resolve overlapping silhouettes in the camera plane. Offsets carry across frames
+// so passing spheres slide around each other without flipping sides. Never edit Z
+// or the underlying graph: focus, rotation and the user's positions stay independent.
+function separateNodes(points, nodes, offsets, cameraZ, dt, pinned) {
+  const gap = CFG_LAYOUT.nodeGap ?? 12;
+  if (gap < 0) return;
+  const decay = Math.exp(-dt / 180);
+  const discs = points.map(([x, y, z], i) => {
+    const scale = cameraZ / Math.max(1, cameraZ - z);
+    const [dx, dy] = offsets[i] || [0, 0];
+    return {
+      x: x * scale + dx * decay, y: y * scale + dy * decay,
+      r: (nodeDiameter(nodes[i]) + gap) * scale / 2, scale
+    };
+  });
+  for (let pass = 0; pass < 10; pass++) {
+    let moved = false;
+    for (let i = 0; i < discs.length; i++) {
+      const a = discs[i];
+      for (let j = i + 1; j < discs.length; j++) {
+        const b = discs[j];
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const min = a.r + b.r;
+        if (dx * dx + dy * dy >= min * min) continue;
+        const dist = Math.hypot(dx, dy);
+        const push = min - dist;
+        if (push < 0.05) continue;
+        const ux = dist ? dx / dist : 1, uy = dist ? dy / dist : 0;
+        const left = i === pinned ? 0 : j === pinned ? push : push / 2;
+        a.x -= left * ux; a.y -= left * uy;
+        b.x += (push - left) * ux; b.y += (push - left) * uy;
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
+  discs.forEach(({x, y, scale}, i) => {
+    const v = points[i];
+    offsets[i] = [x - v[0] * scale, y - v[1] * scale];
+    v[0] = x / scale;
+    v[1] = y / scale;
   });
 }
 
@@ -242,8 +289,8 @@ function buildGraph(nodeCount, density, layout, blogPosts) {
   const items = buildNodeList(nodeCount, blogPosts);
   let nodes;
   if (layout === "random") nodes = layoutRandom(items);
-  else if (layout === "spherical") nodes = layoutSpherical(items);
-  else nodes = layoutSpherical(items); // start point for spring/KK
+  else if (layout === "distributed") nodes = layoutSpherical(items, true);
+  else nodes = layoutSpherical(items); // spherical or start point for spring/KK
   nodes = nodes.map(n => ({...n, vx:0, vy:0, vz:0}));
 
   const edges = makeEdges(nodes, density);
@@ -372,6 +419,7 @@ function Graph({
     velX: 0, velY: 0,
     lastInteract: performance.now(),
     projected: [],
+    offsets: [],
     ser: [],
     activatedAt: [],
     pulseScale: [],
@@ -386,6 +434,8 @@ function Graph({
   React.useEffect(() => {
     const N = graph.nodes.length;
     const s = stateRef.current;
+    s.kick = null;
+    s.offsets = [];
     s.ser = new Array(N).fill("S");
     s.activatedAt = new Array(N).fill(0);
     s.pulseScale = new Array(N).fill(1);
@@ -516,18 +566,8 @@ function Graph({
     renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(renderer.domElement);
 
-    // --- Analogue 50mm f/1.8 depth of field + ISO 800 film grain ---------
-    // 1. Render scene (2× supersampled) into sceneRT (colour + depth).
-    // 2. Crisp 4-tap resolve into sharpRT, packing thin-lens hyperbolic
-    //    signed CoC into alpha (negative = foreground, positive = background).
-    // 3. Build a 4-level CoC-weighted blur pyramid (keeps thin blurred edges
-    //    silky continuous without sharp objects leaking) + a tiny 1/4-res
-    //    near-field CoC dilation map so blurry foreground nodes halo over
-    //    sharp objects behind them.
-    // 4. Composite performs a 24-tap Vogel-spiral circular aperture bokeh
-    //    gather (IGN-rotated, mip-matched, spherical-aberration rim), subtle
-    //    50mm lateral CA & cos^4 vignetting, and 2-octave clumped Gaussian
-    //    ISO 800 film grain with H&D luminance response & subtle dye chroma.
+    // One-sided thin lens. Split light into bands by source blur radius before
+    // filtering. No unfiltered image underneath the out-of-focus geometry.
     const depthTexture = new THREE.DepthTexture();
     depthTexture.type = THREE.UnsignedShortType;
     const halfFloatOK = !!(renderer.extensions.get('EXT_color_buffer_float') ||
@@ -539,15 +579,15 @@ function Graph({
     };
     const sceneRT = new THREE.WebGLRenderTarget(1, 1, { ...rtOpts, depthTexture, depthBuffer: true });
     const sharpRT = new THREE.WebGLRenderTarget(1, 1, rtOpts);
-    const nearA   = new THREE.WebGLRenderTarget(1, 1, rtOpts);
-    const nearB   = new THREE.WebGLRenderTarget(1, 1, rtOpts);
-    const nearTexel = new THREE.Vector2(1, 1);
-    const LEVELS = 4;
-    const pyr = Array.from({ length: LEVELS }, () => ({
-      a: new THREE.WebGLRenderTarget(1, 1, rtOpts),
-      b: new THREE.WebGLRenderTarget(1, 1, rtOpts),
-      texel: new THREE.Vector2(1, 1),
-    }));
+    // Radii in framebuffer pixels. Each successive disc spans twice the distance
+    // along each axis, so the larger discs can be integrated at lower resolution.
+    const radii = [2, 4, 8, 16, 32];
+    const bands = radii.map(() => new THREE.WebGLRenderTarget(1, 1, rtOpts));
+    const layer = new THREE.WebGLRenderTarget(1, 1, {
+      ...rtOpts, type: THREE.UnsignedByteType,
+      generateMipmaps: renderer.capabilities.isWebGL2,
+      minFilter: renderer.capabilities.isWebGL2 ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter,
+    });
 
     const passVert = `
       varying vec2 vUv;
@@ -557,38 +597,20 @@ function Graph({
       uniform float cameraNear;
       uniform float cameraFar;
       uniform float focus;
-      uniform float focusRange;
-      float linearDepth(float z) {
-        float ndc = z * 2.0 - 1.0;
-        return (2.0 * cameraNear * cameraFar) / (cameraFar + cameraNear - ndc * (cameraFar - cameraNear));
-      }
-      // Hyperbolic thin-lens signed CoC: <0 = foreground (blurs faster per unit
-      // distance, like real 50mm f/1.8 glass), >0 = background.
-      float signedCocOf(float z) {
-        float d = linearDepth(z);
-        float raw = ((d - focus) / max(d, 1.0)) * ((focus + focusRange) / max(focusRange, 1.0));
-        return clamp(raw, -1.0, 1.0);
+      uniform float aperturePx;
+      uniform float maxRadius;
+      float radiusOf(float z) {
+        float d = cameraNear * cameraFar / (cameraFar - z * (cameraFar - cameraNear));
+        // The foremost surfaces stay sharp. Blur grows with inverse distance
+        // behind the fixed plane, independent of hover, rotation and fog.
+        return min(maxRadius, aperturePx * max(0.0, 1.0 - focus / d));
       }
     `;
-    const depthUniforms = () => ({
-      cameraNear: { value: camera.near },
-      cameraFar:  { value: camera.far },
-      focus:      { value: CFG_DOF.focus ?? 520 },
-      focusRange: { value: CFG_DOF.focusRange ?? 520 },
-    });
     const passMat = (frag, uniforms) => new THREE.ShaderMaterial({
       uniforms, vertexShader: passVert, fragmentShader: frag, depthTest: false, depthWrite: false,
     });
 
-    const copyMat = passMat(`
-      precision highp float;
-      uniform sampler2D tInput;
-      varying vec2 vUv;
-      void main() { gl_FragColor = texture2D(tInput, vUv); }
-    `, { tInput: { value: null } });
-
-    // Crisp 4-tap rotated-grid supersample resolve (no frosted blur on focal plane).
-    // Packs encoded signed CoC (0.5 + 0.5 * coc) in alpha for 8-bit & half-float safety.
+    const focus = Math.max(1, CFG_DOF.focus ?? 540);
     const resolveMat = passMat(`
       precision highp float;
       uniform sampler2D tColor;
@@ -611,141 +633,78 @@ function Graph({
           min(texture2D(tDepth, vUv + o1).x, texture2D(tDepth, vUv + o2).x),
           min(texture2D(tDepth, vUv + o3).x, texture2D(tDepth, vUv + o4).x)
         );
-        float coc = signedCocOf(z);
-        gl_FragColor = vec4(c, coc * 0.5 + 0.5);
+        // Zero depth coverage on the empty backdrop: never mix the backdrop's
+        // far-plane distance into the thin silhouettes at the edge of a tube.
+        // Reserve alpha zero for empty space, distinct from in-focus surfaces.
+        float code = z >= 1.0 ? 0.0 : (1.0 + radiusOf(z)) / 33.0;
+        gl_FragColor = vec4(c, code);
       }
     `, {
       tColor: { value: sceneRT.texture }, tDepth: { value: depthTexture },
-      texel: { value: new THREE.Vector2() }, ...depthUniforms(),
+      texel: { value: new THREE.Vector2() },
+      cameraNear: { value: camera.near }, cameraFar: { value: camera.far },
+      focus: { value: focus }, aperturePx: { value: 0 }, maxRadius: { value: 0 },
     });
 
-    // 7-tap separable Gaussian for smooth mip pyramid construction.
-    const blurMat = passMat(`
-      precision highp float;
-      uniform sampler2D tInput;
-      uniform vec2 dir;
-      varying vec2 vUv;
-      void main() {
-        vec4 acc = texture2D(tInput, vUv) * 0.2830;
-        acc += (texture2D(tInput, vUv + dir)       + texture2D(tInput, vUv - dir))       * 0.2194;
-        acc += (texture2D(tInput, vUv + dir * 2.0) + texture2D(tInput, vUv - dir * 2.0)) * 0.1079;
-        acc += (texture2D(tInput, vUv + dir * 3.0) + texture2D(tInput, vUv - dir * 3.0)) * 0.0312;
-        gl_FragColor = acc;
-      }
-    `, { tInput: { value: null }, dir: { value: new THREE.Vector2() } });
-
-    // Weight colour by |CoC| so sharp focal-plane geometry never bleeds into
-    // blurred mip levels, while thin blurred edges remain continuous.
-    const prefilterMat = passMat(`
-      precision highp float;
+    // Partition the colour difference from the uniform background between
+    // adjacent disc radii. The sum of the weights (including sharp) is one.
+    const splitMat = passMat(`
       uniform sampler2D tSharp;
-      uniform vec2 texel;
+      uniform vec3 paper;
+      uniform float radius;
       varying vec2 vUv;
+      vec3 splitSample(vec2 uv) {
+        vec4 s = texture2D(tSharp, uv);
+        float r = s.a * 33.0 - 1.0;
+        float lo = radius == 2.0 ? 0.0 : radius * 0.5;
+        float w = min((r - lo) / (radius - lo), 2.0 - r / radius);
+        return abs(s.rgb - paper) * clamp(w, 0.0, 1.0);
+      }
+      uniform vec2 halfTexel;
       void main() {
-        vec4 s0 = texture2D(tSharp, vUv);
-        float c0 = abs(s0.a * 2.0 - 1.0);
-        float c1 = abs(texture2D(tSharp, vUv + texel * vec2(-1.0, -1.0)).a * 2.0 - 1.0);
-        float c2 = abs(texture2D(tSharp, vUv + texel * vec2( 1.0, -1.0)).a * 2.0 - 1.0);
-        float c3 = abs(texture2D(tSharp, vUv + texel * vec2(-1.0,  1.0)).a * 2.0 - 1.0);
-        float c4 = abs(texture2D(tSharp, vUv + texel * vec2( 1.0,  1.0)).a * 2.0 - 1.0);
-        float w = max(min(c0, min(min(c1, c2), min(c3, c4))), 0.04);
-        gl_FragColor = vec4(s0.rgb * w, w);
+        vec2 a = halfTexel, b = vec2(a.x, -a.y);
+        vec3 c = splitSample(vUv+a) + splitSample(vUv-a)
+               + splitSample(vUv+b) + splitSample(vUv-b);
+        gl_FragColor = vec4(c * 0.25, 1.0);
       }
     `, {
-      tSharp: { value: sharpRT.texture },
-      texel: { value: new THREE.Vector2() },
+      tSharp: { value: sharpRT.texture }, paper: { value: new THREE.Color() },
+      halfTexel: { value: new THREE.Vector2() }, radius: { value: 2 },
     });
 
-    // Extract foreground CoC (max(0, -signedCoC)) into 1/4-res target.
-    const nearExtractMat = passMat(`
-      precision highp float;
-      uniform sampler2D tSharp;
-      uniform vec2 texel;
-      varying vec2 vUv;
-      float fgOf(vec2 uv) {
-        return max(0.0, -(texture2D(tSharp, uv).a * 2.0 - 1.0));
-      }
-      void main() {
-        float m = fgOf(vUv);
-        m = max(m, fgOf(vUv + texel * vec2(-1.0, -1.0)));
-        m = max(m, fgOf(vUv + texel * vec2( 1.0, -1.0)));
-        m = max(m, fgOf(vUv + texel * vec2(-1.0,  1.0)));
-        m = max(m, fgOf(vUv + texel * vec2( 1.0,  1.0)));
-        gl_FragColor = vec4(m, 0.0, 0.0, 1.0);
-      }
-    `, {
-      tSharp: { value: sharpRT.texture },
-      texel: { value: new THREE.Vector2() },
-    });
-
-    // Separable max-dilation for foreground CoC reach (ensures near-field bokeh
-    // smoothly halos over sharp objects behind it).
-    const nearDilateMat = passMat(`
-      precision highp float;
-      uniform sampler2D tInput;
-      uniform vec2 dir;
+    // A fixed circular aperture sampled on a sunflower spiral. Mip filtering
+    // integrates subpixel wires without a temporally jittered sampling pattern.
+    const discMat = passMat(`
+      uniform sampler2D source;
+      uniform vec2 stepUV;
       varying vec2 vUv;
       void main() {
-        float m = texture2D(tInput, vUv).r;
-        m = max(m, texture2D(tInput, vUv + dir).r);
-        m = max(m, texture2D(tInput, vUv - dir).r);
-        m = max(m, texture2D(tInput, vUv + dir * 2.0).r);
-        m = max(m, texture2D(tInput, vUv - dir * 2.0).r);
-        m = max(m, texture2D(tInput, vUv + dir * 3.0).r);
-        m = max(m, texture2D(tInput, vUv - dir * 3.0).r);
-        gl_FragColor = vec4(m, 0.0, 0.0, 1.0);
+        vec3 sum = vec3(0.0);
+        for (int i = 0; i < 24; ++i) {
+          float f = float(i) + 0.5;
+          float angle = f * 2.39996323;
+          vec2 delta = vec2(cos(angle), sin(angle)) * sqrt(f / 24.0);
+          sum += texture2D(source, vUv + delta * stepUV).rgb;
+        }
+        gl_FragColor = vec4(sum / 24.0, 1.0);
       }
-    `, { tInput: { value: null }, dir: { value: new THREE.Vector2() } });
+    `, { source: { value: layer.texture }, stepUV: { value: new THREE.Vector2() } });
 
     const compositeMat = passMat(`
       precision highp float;
       uniform sampler2D tSharp;
-      uniform sampler2D tNear;
-      uniform sampler2D tL1;
-      uniform sampler2D tL2;
-      uniform sampler2D tL3;
-      uniform sampler2D tL4;
+      uniform sampler2D tL1, tL2, tL3, tL4, tL5;
+      uniform vec3 paper;
       uniform vec2 resolution;
       uniform float dpr;
       uniform float uTime;
-      uniform float maxBlur;
-      uniform float bokehRing;
-      uniform float caStrength;
       uniform float vignette;
       uniform float isDark;
       uniform float grain;
       uniform float grainSize;
       uniform float grainChroma;
       uniform float grainFps;
-      // ── Risograph print emulation uniforms ──
-      uniform float risoEnabled;
-      uniform vec3  risoKeyInk;
-      uniform vec3  risoPrimaryInk;
-      uniform vec3  risoSecondaryInk;
-      uniform vec2  risoPrimaryOffset;
-      uniform vec2  risoSecondaryOffset;
-      uniform float risoWobbleAmt;
-      uniform float risoWobbleSpeed;
-      uniform float risoHalftoneOn;
-      uniform float risoDotScale;
-      uniform float risoStochastic;
-      uniform float risoHalftoneStrength;
-      uniform vec3  risoAngles;
-      uniform float risoMaxDensity;
-      uniform float risoStencilVoids;
-      uniform float risoEdgeSquash;
-      uniform float risoUnderprint;
-      uniform float risoFiber;
-      uniform float risoRollerLines;
-      uniform float risoPressContrast;
       varying vec2 vUv;
-
-      const float GOLDEN_ANGLE = 2.39996323;
-
-      // Interleaved Gradient Noise (Jimenez 2014) for clean per-pixel bokeh rotation
-      float ign(vec2 p) {
-        return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
-      }
 
       // Artifact-free 2D -> 3D hash (Dave Hoskins — avoids GPU sin() striping)
       vec3 hash32(vec2 p) {
@@ -767,136 +726,17 @@ function Graph({
         return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
       }
 
-      // Rotated halftone dot screen + stochastic banana-paper stencil grain threshold
-      float risoScreen(float density, vec2 cssCoord, float angleDeg, float dotPitch, float stochasticMix, float strength, float stencilNoise) {
-        if (density <= 0.002) return 0.0;
-        float rad = angleDeg * 0.01745329;
-        float c = cos(rad), s = sin(rad);
-        vec2 g = mat2(c, -s, s, c) * (cssCoord / max(dotPitch, 1.2));
-        // Classic Euclidean round-dot halftone wave in [0, 1]
-        float dotWave = (sin(g.x * 6.2831853) * sin(g.y * 6.2831853)) * 0.5 + 0.5;
-        // Blend ordered halftone dot with stochastic FM stencil fiber noise
-        float thresh = mix(dotWave, stencilNoise, stochasticMix);
-        // Soft anti-aliased stencil threshold so dots feel pressed into paper fibers
-        float screened = smoothstep(thresh - 0.16, thresh + 0.16, density * 1.06);
-        // Solid cores stay rich while midtones & bokeh fringes break into crisp zine dots
-        float midWeight = 1.0 - pow(clamp(density, 0.0, 1.0), 2.6) * 0.65;
-        return mix(density, screened, strength * midWeight);
-      }
-
-      vec3 fetchPyr(sampler2D t, vec2 uv, vec3 fallback) {
-        vec4 s = texture2D(t, uv);
-        return mix(fallback, s.rgb / max(s.a, 0.001), smoothstep(0.03, 0.12, s.a));
-      }
-
-      vec3 sampleMip(vec2 uv, float mip, vec3 sharpCol) {
-        if (mip <= 0.02) return sharpCol;
-        if (mip < 1.0) {
-          vec3 l1 = fetchPyr(tL1, uv, sharpCol);
-          return mix(sharpCol, l1, mip);
-        }
-        if (mip < 2.0) {
-          vec3 l1 = fetchPyr(tL1, uv, sharpCol);
-          vec3 l2 = fetchPyr(tL2, uv, l1);
-          return mix(l1, l2, mip - 1.0);
-        }
-        if (mip < 3.0) {
-          vec3 l2 = fetchPyr(tL2, uv, sharpCol);
-          vec3 l3 = fetchPyr(tL3, uv, l2);
-          return mix(l2, l3, mip - 2.0);
-        }
-        vec3 l3 = fetchPyr(tL3, uv, sharpCol);
-        vec3 l4 = fetchPyr(tL4, uv, l3);
-        return mix(l3, l4, clamp(mip - 3.0, 0.0, 1.0));
-      }
-
       void main() {
-        vec4 centerSample = texture2D(tSharp, vUv);
-        vec3 centerCol = centerSample.rgb;
-        float centerCoc = centerSample.a * 2.0 - 1.0;
-        // Scale maxBlur by dpr so bokeh radius is consistent in CSS px across 1x & Retina
-        float maxBlurPx = maxBlur * dpr;
-        float centerR = centerCoc * maxBlurPx;
-        float aCenter = abs(centerR);
-        float nearR = texture2D(tNear, vUv).r * maxBlurPx;
-        float gatherR = max(aCenter, nearR);
-
-        vec3 col = centerCol;
-
-        if (gatherR >= 0.55) {
-          float rot = ign(gl_FragCoord.xy) * 6.2831853;
-          // Match tap footprint to pyramid mip level so thin blurred tubes stay
-          // silky continuous while preserving a true circular aperture bokeh disc.
-          float mip = clamp(log2(max(1.0, gatherR * 0.22)), 0.0, 3.0);
-          float feather = max(1.2 * dpr, gatherR * 0.12);
-
-          float centerIsFg = centerR < -0.5 * dpr ? 1.0 : 0.0;
-          float bgW = 1.0 - centerIsFg;
-          vec3 bgCol = centerCol * bgW;
-
-          vec3 fgCol = centerCol * centerIsFg;
-          float fgW = centerIsFg;
-          float fgCoverage = centerIsFg;
-
-          for (int i = 0; i < 24; i++) {
-            float fi = float(i) + 0.5;
-            float normR = sqrt(fi / 24.0);
-            float ang = fi * GOLDEN_ANGLE + rot;
-            float d = normR * gatherR;
-            vec2 offsetPx = vec2(cos(ang), sin(ang)) * d;
-            vec2 tapUv = clamp(vUv + offsetPx / resolution, vec2(0.001), vec2(0.999));
-
-            vec4 ts = texture2D(tSharp, tapUv);
-            float tapR = (ts.a * 2.0 - 1.0) * maxBlurPx;
-            float aTap = abs(tapR);
-
-            // Subtle 50mm f/1.8 spherical aberration: gently brighter bokeh disc rim
-            float ringW = mix(1.0 - bokehRing * 0.45, 1.0 + bokehRing, smoothstep(0.55, 0.96, normR));
-
-            if (tapR < -0.5 * dpr) {
-              float w = smoothstep(d - feather, d + feather, aTap);
-              if (w > 0.001) {
-                vec3 tc = sampleMip(tapUv, mip * 0.85, ts.rgb);
-                fgCol += tc * w * ringW;
-                fgW += w * ringW;
-                fgCoverage += w;
-              }
-            } else {
-              // Background & focal-plane taps: never leak from sharp focal plane
-              // onto backdrop, and never bleed blurred background over sharp nodes.
-              float effR = (tapR < centerR) ? aTap : min(aCenter, aTap);
-              float w = smoothstep(d - feather, d + feather, effR);
-              if (w > 0.001) {
-                vec3 tc = sampleMip(tapUv, mip, ts.rgb);
-                bgCol += tc * w * ringW;
-                bgW += w * ringW;
-              }
-            }
-          }
-
-          col = bgW > 0.001 ? (bgCol / bgW) : centerCol;
-          if (fgW > 0.001) {
-            vec3 fg = fgCol / fgW;
-            float fgAlpha = clamp((fgCoverage / 25.0) * 1.15, 0.0, 1.0);
-            col = mix(col, fg, fgAlpha);
-          }
-        }
-
-        // Subtle 50mm f/1.8 lateral chromatic aberration (0 at optical centre)
-        if (caStrength > 0.001) {
-          vec2 radial = vUv - 0.5;
-          float r2 = dot(radial, radial);
-          vec2 caShift = radial * r2 * caStrength * 2.4 * dpr / resolution;
-          vec2 uvR = clamp(vUv + caShift, vec2(0.001), vec2(0.999));
-          vec2 uvB = clamp(vUv - caShift, vec2(0.001), vec2(0.999));
-          float caMip = clamp(log2(max(1.0, gatherR * 0.35)), 0.0, 2.0);
-          vec3 sR = sampleMip(uvR, caMip, texture2D(tSharp, uvR).rgb);
-          vec3 sB = sampleMip(uvB, caMip, texture2D(tSharp, uvB).rgb);
-          col.r = mix(col.r, sR.r, 0.45);
-          col.b = mix(col.b, sB.b, 0.45);
-        }
-
-        // Natural cos^4(theta) optical vignetting (delicate on light paper, richer on dark)
+        vec4 s = texture2D(tSharp, vUv);
+        float r = s.a * 33.0 - 1.0;
+        float sharp = 1.0 - clamp(r * 0.5, 0.0, 1.0);
+        vec3 blurred = texture2D(tL1, vUv).rgb + texture2D(tL2, vUv).rgb
+                     + texture2D(tL3, vUv).rgb + texture2D(tL4, vUv).rgb
+                     + texture2D(tL5, vUv).rgb;
+        // An opaque focused sphere masks light from more distant wires.
+        float visibility = s.a == 0.0 ? 1.0 : smoothstep(0.0, 0.8, r);
+        vec3 col = paper + (s.rgb - paper) * sharp + visibility * mix(-blurred, blurred, isDark);
+        col = clamp(col, 0.0, 1.0);
         if (vignette > 0.001) {
           vec2 centered = (vUv - 0.5) * vec2(resolution.x / max(resolution.y, 1.0), 1.0);
           float r2 = dot(centered, centered);
@@ -927,8 +767,7 @@ function Graph({
           float luma = dot(col, vec3(0.299, 0.587, 0.114));
           float midtone = sin(clamp(luma, 0.0, 1.0) * 3.14159265);
           float hdEnvelope = mix(0.40, 1.0, midtone);
-          float blurBoost = 1.0 + 0.22 * clamp(gatherR / max(maxBlurPx, 1.0), 0.0, 1.0);
-          float amp = grain * hdEnvelope * blurBoost;
+          float amp = grain * hdEnvelope;
 
           // Keep symmetric grain headroom near paper white (#fff) & ink black (#000)
           float hiPull = smoothstep(0.92, 1.0, luma) * grain * 0.15;
@@ -936,162 +775,27 @@ function Graph({
           col = clamp(col - hiPull + loLift + filmG * amp, 0.0, 1.0);
         }
 
-        // ── Risograph Multi-Drum Print Emulation ───────────────────────────
-        if (risoEnabled > 0.5) {
-          vec2 cssCoord = gl_FragCoord.xy / max(dpr, 1.0);
-
-          // Static paper-locked fiber & banana-paper stencil master texture
-          vec3 nCoarse = grainNoise(cssCoord * 0.52 + vec2(13.4, 29.1));
-          vec3 nFine   = grainNoise(cssCoord * 1.65 + vec2(71.2, 53.8));
-          vec3 nMicro  = hash32(floor(cssCoord * 1.35));
-          float paperFiber  = (nCoarse.x * 0.62 + nFine.x * 0.38);
-          float stencilTex  = clamp((nFine.y * 0.58 + nMicro.y * 0.42) + 0.5, 0.0, 1.0);
-          float voidSpeckle = clamp((nFine.z * 0.52 + nMicro.z * 0.48) + 0.5, 0.0, 1.0);
-
-          // Drum misregistration offsets (with optional subtle feed breathing)
-          float wobPhase = uTime * risoWobbleSpeed * 6.2831853;
-          vec2 wob1 = vec2(cos(wobPhase), sin(wobPhase * 0.73)) * risoWobbleAmt;
-          vec2 wob2 = vec2(sin(wobPhase * 0.81), -cos(wobPhase * 0.67)) * risoWobbleAmt;
-          vec2 uvP = clamp(vUv + (risoPrimaryOffset   + wob1) * dpr / resolution, vec2(0.001), vec2(0.999));
-          vec2 uvS = clamp(vUv + (risoSecondaryOffset + wob2) * dpr / resolution, vec2(0.001), vec2(0.999));
-
-          float drumMip = clamp(log2(max(1.0, gatherR * 0.32)), 0.0, 2.5);
-          vec3 colP = sampleMip(uvP, drumMip, texture2D(tSharp, uvP).rgb);
-          vec3 colS = sampleMip(uvS, drumMip, texture2D(tSharp, uvS).rgb);
-
-          // Decompose scene into ink drum densities:
-          // - Key drum (black in light/cream, chalk-white in dark mode)
-          // - Primary drum (Hot Pink / Magenta + underprint shadow pass)
-          // - Secondary drum (Print Blue / Cyan + underprint shadow pass)
-          float luma0 = dot(col,  vec3(0.299, 0.587, 0.114));
-          float lumaP = dot(colP, vec3(0.299, 0.587, 0.114));
-          float lumaS = dot(colS, vec3(0.299, 0.587, 0.114));
-
-          float darkness0 = mix(clamp(1.0 - luma0, 0.0, 1.0), clamp(luma0, 0.0, 1.0), isDark);
-          float darknessP = mix(clamp(1.0 - lumaP, 0.0, 1.0), clamp(lumaP, 0.0, 1.0), isDark);
-          float darknessS = mix(clamp(1.0 - lumaS, 0.0, 1.0), clamp(lumaS, 0.0, 1.0), isDark);
-
-          // Detect chromatic accents (hover pink, external blue, perturb gold)
-          float pinkChroma0 = max(0.0, col.r  - max(col.g,  col.b));
-          float pinkChromaP = max(0.0, colP.r - max(colP.g, colP.b));
-          float blueChroma0 = max(0.0, col.b  - col.r * 0.75);
-          float blueChromaS = max(0.0, colS.b - colS.r * 0.75);
-          float goldChroma0 = max(0.0, min(col.r, col.g) - col.b);
-
-          // Key drum carries neutral darks (reduced on pure chromatic hover/active nodes)
-          float chromaMask0 = clamp((pinkChroma0 + blueChroma0 + goldChroma0) * 1.45, 0.0, 0.92);
-          float dKey = darkness0 * (1.0 - chromaMask0);
-
-          // Primary & Secondary drums carry both their chromatic accents AND a subtle
-          // misregistered underprint beneath the black key nodes/edges (classic 2-drum overprint)
-          float dPrimary   = clamp(pinkChromaP * 1.65 + goldChroma0 * 0.85 + darknessP * (1.0 - chromaMask0) * risoUnderprint, 0.0, 1.0);
-          float dSecondary = clamp(blueChromaS * 1.65 + darknessS * (1.0 - chromaMask0) * risoUnderprint * 0.82, 0.0, 1.0);
-
-          // Ink squash / capillary rim at sharp tonal boundaries
-          float edgeGrad = abs(darkness0 - darknessP) + abs(darkness0 - darknessS);
-          float squash = edgeGrad * risoEdgeSquash * (0.65 + 0.7 * stencilTex);
-          dKey = clamp(dKey + squash * 0.45, 0.0, 1.0);
-
-          // Apply rotated halftone dot screen + stochastic FM stencil threshold per drum
-          if (risoHalftoneOn > 0.5 && risoHalftoneStrength > 0.001) {
-            dKey       = risoScreen(dKey,       cssCoord, risoAngles.x, risoDotScale,        risoStochastic, risoHalftoneStrength, stencilTex);
-            dPrimary   = risoScreen(dPrimary,   cssCoord, risoAngles.y, risoDotScale * 1.04, risoStochastic, risoHalftoneStrength * 0.92, stencilTex);
-            dSecondary = risoScreen(dSecondary, cssCoord, risoAngles.z, risoDotScale * 1.04, risoStochastic, risoHalftoneStrength * 0.92, 1.0 - stencilTex);
-          }
-
-          // Banana-paper stencil fiber micro-voids & soy ink max density cap
-          float fiberBreak = 1.0 - risoStencilVoids * (0.45 * (1.0 - voidSpeckle) + 0.35 * smoothstep(0.62, 0.95, voidSpeckle));
-          float inkGain = risoMaxDensity * clamp(fiberBreak, 0.35, 1.0);
-          dKey       *= inkGain;
-          dPrimary   *= inkGain;
-          dSecondary *= inkGain;
-
-          // Roller feed micro-striations along vertical drum travel
-          float roller = 1.0;
-          if (risoRollerLines > 0.001) {
-            float rWave = sin(cssCoord.x * 0.37 + nCoarse.y * 2.5) * 0.5 + 0.5;
-            float rFine = sin(cssCoord.x * 2.9) * 0.5 + 0.5;
-            roller = 1.0 - risoRollerLines * (0.14 * rWave * rFine);
-          }
-
-          // Uncoated paper stock tooth + physical soy-ink overprint
-          if (isDark < 0.5) {
-            // Subtractive multiply ink transfer on warm uncoated Munken / cream stock
-            vec3 paper = col + vec3(paperFiber * 0.028 * risoFiber, paperFiber * 0.024 * risoFiber, paperFiber * 0.016 * risoFiber);
-            // Reconstruct clean paper base where scene had dark ink, preserving chromatic gold/SER glow
-            vec3 basePaper = mix(vec3(0.985, 0.976, 0.953), col, clamp(goldChroma0 * 2.0, 0.0, 1.0));
-            basePaper += vec3(paperFiber * 0.032 * risoFiber, paperFiber * 0.027 * risoFiber, paperFiber * 0.018 * risoFiber);
-
-            // Multiply each translucent soy-ink drum layer onto the paper stock
-            vec3 printed = basePaper;
-            printed *= mix(vec3(1.0), risoSecondaryInk, clamp(dSecondary * roller, 0.0, 1.0));
-            printed *= mix(vec3(1.0), risoPrimaryInk,   clamp(dPrimary   * roller, 0.0, 1.0));
-            printed *= mix(vec3(1.0), risoKeyInk,       clamp(dKey       * roller, 0.0, 1.0));
-
-            // Blend with continuous optical pass so subtle SER / gold states stay vivid
-            col = mix(paper, printed, clamp(dKey + dPrimary + dSecondary + risoFiber * 0.5, 0.0, 1.0));
-          } else {
-            // Screen / opaque fluorescent & chalk drums on heavy black cardstock
-            vec3 darkStock = vec3(0.067, 0.067, 0.075) + vec3(paperFiber * 0.022 * risoFiber);
-            vec3 printed = darkStock;
-            printed = 1.0 - (1.0 - printed) * (1.0 - risoSecondaryInk * clamp(dSecondary * roller, 0.0, 1.0));
-            printed = 1.0 - (1.0 - printed) * (1.0 - risoPrimaryInk   * clamp(dPrimary   * roller, 0.0, 1.0));
-            printed = 1.0 - (1.0 - printed) * (1.0 - risoKeyInk       * clamp(dKey       * roller, 0.0, 1.0));
-            col = mix(col + vec3(paperFiber * 0.018 * risoFiber), printed, clamp(dKey + dPrimary + dSecondary + 0.35, 0.0, 1.0));
-          }
-
-          // Gentle zine press S-curve contrast
-          if (risoPressContrast > 0.001) {
-            vec3 sCurve = col * col * (3.0 - 2.0 * col);
-            col = mix(col, sCurve, risoPressContrast * 0.45);
-          }
-          col = clamp(col, 0.0, 1.0);
-        }
-
         gl_FragColor = vec4(col, 1.0);
       }
     `, {
-      tSharp: { value: sharpRT.texture }, tNear: { value: nearA.texture },
-      tL1: { value: pyr[0].a.texture }, tL2: { value: pyr[1].a.texture },
-      tL3: { value: pyr[2].a.texture }, tL4: { value: pyr[3].a.texture },
+      tSharp: { value: sharpRT.texture }, paper: splitMat.uniforms.paper,
+      tL1: { value: bands[0].texture }, tL2: { value: bands[1].texture },
+      tL3: { value: bands[2].texture }, tL4: { value: bands[3].texture },
+      tL5: { value: bands[4].texture },
       resolution: { value: new THREE.Vector2(1, 1) },
       dpr:        { value: Math.min(2, window.devicePixelRatio || 1) },
       uTime:      { value: 0 },
-      maxBlur:    { value: CFG_DOF.maxBlur ?? 18 },
-      bokehRing:  { value: CFG_DOF.bokehRing ?? 0.18 },
-      caStrength: { value: CFG_DOF.chromaticAberration ?? 0.9 },
       vignette:   { value: CFG_DOF.vignette ?? 0.22 },
       isDark:     { value: dark ? 1.0 : 0.0 },
       grain:      { value: CFG_DOF.grain ?? 0.085 },
       grainSize:  { value: CFG_DOF.grainSize ?? 1.45 },
       grainChroma:{ value: CFG_DOF.grainChroma ?? 0.22 },
       grainFps:   { value: CFG_DOF.grainFps ?? 24 },
-      // Risograph uniforms populated from window.RISO_CONFIG
-      risoEnabled:          { value: (RISO.enabled ?? true) ? 1.0 : 0.0 },
-      risoKeyInk:           { value: new THREE.Color(dark ? (RISO_INKS.darkKey || "#EFECE4") : (RISO_INKS.key || "#18181A")) },
-      risoPrimaryInk:       { value: new THREE.Color(dark ? (RISO_INKS.darkPrimary || "#FF48B0") : (RISO_INKS.primary || "#F53A61")) },
-      risoSecondaryInk:     { value: new THREE.Color(dark ? (RISO_INKS.darkSecondary || "#3898EC") : (RISO_INKS.secondary || "#0078BF")) },
-      risoPrimaryOffset:    { value: new THREE.Vector2(...(RISO_REG.primaryOffset || [2.1, -1.3])) },
-      risoSecondaryOffset:  { value: new THREE.Vector2(...(RISO_REG.secondaryOffset || [-1.9, 1.4])) },
-      risoWobbleAmt:        { value: RISO_REG.wobbleAmount ?? 0.35 },
-      risoWobbleSpeed:      { value: RISO_REG.wobbleSpeed ?? 0.65 },
-      risoHalftoneOn:       { value: (RISO_HALF.enabled ?? true) ? 1.0 : 0.0 },
-      risoDotScale:         { value: RISO_HALF.dotScale ?? 3.4 },
-      risoStochastic:       { value: RISO_HALF.stochastic ?? 0.44 },
-      risoHalftoneStrength: { value: RISO_HALF.strength ?? 0.72 },
-      risoAngles:           { value: new THREE.Vector3(RISO_HALF.angles?.key ?? 45.0, RISO_HALF.angles?.primary ?? 15.0, RISO_HALF.angles?.secondary ?? 75.0) },
-      risoMaxDensity:       { value: RISO_INK.maxDensity ?? 0.91 },
-      risoStencilVoids:     { value: RISO_INK.stencilVoids ?? 0.34 },
-      risoEdgeSquash:       { value: RISO_INK.edgeSquash ?? 0.32 },
-      risoUnderprint:       { value: RISO_INK.underprint ?? 0.38 },
-      risoFiber:            { value: RISO_PAPER.fiberIntensity ?? 0.28 },
-      risoRollerLines:      { value: RISO_PAPER.rollerLines ?? 0.08 },
-      risoPressContrast:    { value: RISO_PAPER.pressContrast ?? 0.25 },
     });
 
     const passScene = new THREE.Scene();
     const passCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-    const passQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), copyMat);
+    const passQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), compositeMat);
     passQuad.frustumCulled = false;
     passScene.add(passQuad);
     const runPass = (mat, target) => {
@@ -1104,96 +808,40 @@ function Graph({
       renderer.setRenderTarget(sceneRT);
       renderer.render(scene, camera);
 
-      // 1. Crisp 2× supersample resolve + signed hyperbolic thin-lens CoC
+      const { width, height } = sharpRT;
+      // Project the entrance pupil radius onto the sensor at the focus distance.
+      const pupil = (CFG_DOF.focalLength ?? 50) / (2 * Math.max(0.1, CFG_DOF.fStop ?? 1.4));
+      const projected = 0.5 * height * camera.projectionMatrix.elements[5] * pupil / focus;
+      resolveMat.uniforms.aperturePx.value = projected;
+      resolveMat.uniforms.maxRadius.value = Math.min(32, renderer.getPixelRatio() * (CFG_DOF.maxBlur ?? 16));
       runPass(resolveMat, sharpRT);
-
-      // 2. CoC-weighted blur pyramid for continuous out-of-focus edges
-      for (let i = 0; i < LEVELS; i++) {
-        const L = pyr[i];
-        if (i === 0) {
-          runPass(prefilterMat, L.a);
-        } else {
-          copyMat.uniforms.tInput.value = pyr[i - 1].a.texture;
-          runPass(copyMat, L.a);
-        }
-        blurMat.uniforms.tInput.value = L.a.texture;
-        blurMat.uniforms.dir.value.set(L.texel.x, 0);
-        runPass(blurMat, L.b);
-        blurMat.uniforms.tInput.value = L.b.texture;
-        blurMat.uniforms.dir.value.set(0, L.texel.y);
-        runPass(blurMat, L.a);
-      }
-
-      // 3. Quarter-res foreground CoC max-dilation so near blur halos over sharp nodes
-      runPass(nearExtractMat, nearA);
-      nearDilateMat.uniforms.tInput.value = nearA.texture;
-      nearDilateMat.uniforms.dir.value.set(nearTexel.x, 0);
-      runPass(nearDilateMat, nearB);
-      nearDilateMat.uniforms.tInput.value = nearB.texture;
-      nearDilateMat.uniforms.dir.value.set(0, nearTexel.y);
-      runPass(nearDilateMat, nearA);
-
-      // 4. Final circular bokeh gather + 50mm optics + ISO 800 film grain + Riso press
-      const rc = window.RISO_CONFIG || {};
-      const rInks = rc.inks || {};
-      const rReg  = rc.registration || {};
-      const rHalf = rc.halftone || {};
-      const rInk  = rc.ink || {};
-      const rPap  = rc.paper || {};
+      radii.forEach((r, i) => {
+        splitMat.uniforms.radius.value = r;
+        runPass(splitMat, layer);
+        discMat.uniforms.stepUV.value.set(r / width, r / height);
+        runPass(discMat, bands[i]);
+      });
       const u = compositeMat.uniforms;
       u.uTime.value = (now || performance.now()) * 0.001;
-      u.risoEnabled.value = (rc.enabled ?? true) ? 1.0 : 0.0;
-      const isDk = u.isDark.value > 0.5;
-      u.risoKeyInk.value.set(isDk ? (rInks.darkKey || "#EFECE4") : (rInks.key || "#18181A"));
-      u.risoPrimaryInk.value.set(isDk ? (rInks.darkPrimary || "#FF48B0") : (rInks.primary || "#F53A61"));
-      u.risoSecondaryInk.value.set(isDk ? (rInks.darkSecondary || "#3898EC") : (rInks.secondary || "#0078BF"));
-      if (rReg.primaryOffset)   u.risoPrimaryOffset.value.set(rReg.primaryOffset[0], rReg.primaryOffset[1]);
-      if (rReg.secondaryOffset) u.risoSecondaryOffset.value.set(rReg.secondaryOffset[0], rReg.secondaryOffset[1]);
-      u.risoWobbleAmt.value        = rReg.wobbleAmount ?? 0.35;
-      u.risoWobbleSpeed.value      = rReg.wobbleSpeed ?? 0.65;
-      u.risoHalftoneOn.value       = (rHalf.enabled ?? true) ? 1.0 : 0.0;
-      u.risoDotScale.value         = rHalf.dotScale ?? 3.4;
-      u.risoStochastic.value       = rHalf.stochastic ?? 0.44;
-      u.risoHalftoneStrength.value = rHalf.strength ?? 0.72;
-      if (rHalf.angles) {
-        u.risoAngles.value.set(rHalf.angles.key ?? 45.0, rHalf.angles.primary ?? 15.0, rHalf.angles.secondary ?? 75.0);
-      }
-      u.risoMaxDensity.value    = rInk.maxDensity ?? 0.91;
-      u.risoStencilVoids.value  = rInk.stencilVoids ?? 0.34;
-      u.risoEdgeSquash.value    = rInk.edgeSquash ?? 0.32;
-      u.risoUnderprint.value    = rInk.underprint ?? 0.38;
-      u.risoFiber.value         = rPap.fiberIntensity ?? 0.28;
-      u.risoRollerLines.value   = rPap.rollerLines ?? 0.08;
-      u.risoPressContrast.value = rPap.pressContrast ?? 0.25;
       runPass(compositeMat, null);
     };
 
+    const ss = Math.min(2, Math.max(1, CFG_DOF.renderScale ?? 1.5));
     const resizeDof = () => {
       const w = container.clientWidth, h = container.clientHeight;
       const pr = renderer.getPixelRatio();
-      const ss = Math.min(2, Math.max(1, CFG_DOF.renderScale ?? 2));
       const W = Math.max(1, Math.round(w * pr)), H = Math.max(1, Math.round(h * pr));
       sceneRT.setSize(Math.round(W * ss), Math.round(H * ss));
       sharpRT.setSize(W, H);
       resolveMat.uniforms.texel.value.set(1 / (W * ss), 1 / (H * ss));
-      prefilterMat.uniforms.texel.value.set(1 / W, 1 / H);
-      nearExtractMat.uniforms.texel.value.set(1 / W, 1 / H);
-      const nw = Math.max(1, Math.round(W / 4)), nh = Math.max(1, Math.round(H / 4));
-      nearA.setSize(nw, nh);
-      nearB.setSize(nw, nh);
-      // 3 dilation steps at 1/4-res cover full maxBlur * dpr reach
-      const nearStride = Math.max(1.0, ((CFG_DOF.maxBlur ?? 18) * pr) / 12.0);
-      nearTexel.set(nearStride / nw, nearStride / nh);
+      splitMat.uniforms.halfTexel.value.set(0.5 / W, 0.5 / H);
+      layer.setSize(Math.ceil(W / 2), Math.ceil(H / 2));
+      bands.forEach((band, i) => {
+        const stride = Math.max(2, radii[i] / 3);
+        band.setSize(Math.ceil(W / stride), Math.ceil(H / stride));
+      });
       compositeMat.uniforms.resolution.value.set(W, H);
       compositeMat.uniforms.dpr.value = pr;
-      let lw = W, lh = H;
-      for (const L of pyr) {
-        lw = Math.max(1, Math.round(lw / 2));
-        lh = Math.max(1, Math.round(lh / 2));
-        L.a.setSize(lw, lh);
-        L.b.setSize(lw, lh);
-        L.texel.set(1 / lw, 1 / lh);
-      }
     };
     resizeDof();
 
@@ -1210,13 +858,11 @@ function Graph({
       try { bgColor.setStyle(css); }
       catch { bgColor.setHex(document.body.dataset.mode === "dark" ? 0x111113 : 0xfbf9f3); }
       scene.background = bgColor;
+      splitMat.uniforms.paper.value.copy(bgColor);
       scene.fog.color.copy(bgColor);
       const bgLuma = bgColor.r * 0.299 + bgColor.g * 0.587 + bgColor.b * 0.114;
       const isDk = bgLuma < 0.5;
       compositeMat.uniforms.isDark.value = isDk ? 1.0 : 0.0;
-      compositeMat.uniforms.risoKeyInk.value.set(isDk ? (RISO_INKS.darkKey || "#EFECE4") : (RISO_INKS.key || "#18181A"));
-      compositeMat.uniforms.risoPrimaryInk.value.set(isDk ? (RISO_INKS.darkPrimary || "#FF48B0") : (RISO_INKS.primary || "#F53A61"));
-      compositeMat.uniforms.risoSecondaryInk.value.set(isDk ? (RISO_INKS.darkSecondary || "#3898EC") : (RISO_INKS.secondary || "#0078BF"));
     };
     syncBackground();
     const modeObs = new MutationObserver(syncBackground);
@@ -1227,9 +873,9 @@ function Graph({
     scene.add(spriteGroup);
 
     const maxInstances = 12000;
-    // 12 radial segments: round enough that the shading below reads as a
+    // 24 radial segments: round enough that the shading below reads as a
     // tube rather than a faceted prism.
-    const baseCylGeo = new THREE.CylinderGeometry(1, 1, 1, 12, 1, false);
+    const baseCylGeo = new THREE.CylinderGeometry(1, 1, 1, 24, 1, false);
     baseCylGeo.translate(0, 0.5, 0);
 
     // --- Edge shaders ---
@@ -1239,6 +885,8 @@ function Graph({
       varying float vOpacity;
       varying float vFogDepth;
       varying vec3 vNormal;
+      varying vec3 vView;
+      varying vec3 vAxis;
       void main() {
         vOpacity = instanceOpacity;
         vec4 mvPosition = modelViewMatrix * instanceMatrix * vec4(position, 1.0);
@@ -1246,6 +894,8 @@ function Graph({
         vFogDepth = -mvPosition.z;
         // Instance scale is per-axis and cylinder normals are axis-aligned in
         // local space, so a plain mat3 transform + normalize is exact here.
+        vView = -mvPosition.xyz;
+        vAxis = normalize(normalMatrix * instanceMatrix[1].xyz);
         vNormal = normalize(normalMatrix * mat3(instanceMatrix) * normal);
       }
     `;
@@ -1260,14 +910,18 @@ function Graph({
       varying float vOpacity;
       varying float vFogDepth;
       varying vec3 vNormal;
+      varying vec3 vView;
+      varying vec3 vAxis;
       void main() {
-        // Soft matte lighting from the upper left: lit side lifts toward
-        // white, unlit side sinks toward black, so it works on either theme.
-        vec3 L = normalize(vec3(-0.45, 0.7, 0.55));
-        float lam = max(dot(normalize(vNormal), L), 0.0);
-        vec3 c = color;
-        c = mix(c, vec3(1.0), shading * 0.9 * lam);
-        c = mix(c, vec3(0.0), shading * 0.8 * (1.0 - lam));
+        // A fine silhouette around a shaded cylindrical core, in either polarity.
+        vec3 n = normalize(vNormal);
+        // Project the eye onto the tube cross section, even for steep links.
+        vec3 across = normalize(vView - vAxis * dot(vView, vAxis));
+        float facing = abs(dot(n, across));
+        float edge = 1.0 - smoothstep(0.36, 0.72, facing);
+        float light = clamp(dot(n, normalize(vec3(-0.45, 0.70, 0.55))), 0.0, 1.0);
+        float tone = (0.30 + 0.42 * facing + 0.28 * light) * shading * (1.0 - edge);
+        vec3 c = mix(color, fogColor, tone);
         float alpha = baseOpacity * vOpacity;
         // Mix color toward fog/background instead of using transparency
         // so edges stay opaque and write to depth buffer correctly
@@ -1328,6 +982,7 @@ function Graph({
     const ro = new ResizeObserver(() => {
       const w = container.clientWidth;
       const h = container.clientHeight;
+      if (!w || !h) return;
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
@@ -1339,16 +994,16 @@ function Graph({
       scene, camera, renderer, spriteGroup, sprites,
       regTubes, cutTubes, hoverTubes, regMat, cutMat, hoverMat, maxInstances,
       regGeo, cutGeo, hoverGeo,
-      renderDof, syncBackground,
+      renderDof, syncBackground, ss,
     };
 
     return () => {
       ro.disconnect();
       modeObs.disconnect();
       container.removeChild(renderer.domElement);
-      for (const rt of [sceneRT, sharpRT, nearA, nearB, ...pyr.flatMap(L => [L.a, L.b])]) rt.dispose();
+      for (const rt of [sceneRT, sharpRT, layer, ...bands]) rt.dispose();
       depthTexture.dispose();
-      for (const m of [copyMat, resolveMat, blurMat, prefilterMat, nearExtractMat, nearDilateMat, compositeMat]) m.dispose();
+      for (const m of [resolveMat, splitMat, discMat, compositeMat]) m.dispose();
       passQuad.geometry.dispose();
       renderer.dispose();
     };
@@ -1390,7 +1045,17 @@ function Graph({
     const fragmentShader = `
       uniform vec3 color;
       uniform float opacity;
-      uniform float shading;
+      uniform float lineWidth;
+      uniform float meridians;
+      uniform float parallels;
+      uniform float gridOpacity;
+      uniform float tint;
+
+      // Derivatives keep the construction lines approximately one CSS pixel wide.
+      float stroke(float distanceField) {
+        float px = abs(distanceField) / max(fwidth(distanceField), 0.00001);
+        return 1.0 - smoothstep(max(0.0, lineWidth * 0.5 - 0.5), lineWidth * 0.5 + 0.5, px);
+      }
       varying vec2 vUv;
       varying float vCenterZ;
       varying float vRadius;
@@ -1402,11 +1067,17 @@ function Graph({
         float r2 = dot(p, p);
         if (r2 > 1.0) discard;
 
-        float alpha = 1.0 - smoothstep(0.92, 1.0, r2);
-
-        // Shade the disc as a sphere (billboards face the camera, so view-space
-        // lighting is exact) with the same light as the edge tubes.
-        vec3 n = vec3(p.x, p.y, sqrt(max(0.0, 1.0 - r2)));
+        vec3 n = vec3(p, sqrt(max(0.0, 1.0 - r2)));
+        // Isometric polar axis, tilted towards the viewer by 35.26 degrees.
+        float north = dot(n, vec3(0.0, 0.81649658, 0.57735027));
+        float front = dot(n, vec3(0.0, -0.57735027, 0.81649658));
+        float lon = atan(p.x, front);
+        float lat = asin(clamp(north, -1.0, 1.0));
+        float grid = max(stroke(sin(lon * meridians)), stroke(sin(lat * parallels)));
+        float outline = stroke(1.0 - r2);
+        float coverage = max(outline, grid * gridOpacity);
+        vec3 surface = mix(fogColor, color, tint);
+        vec3 c = mix(surface, color, coverage);
 
         // Write the depth of the sphere's surface, not the flat billboard, so
         // tubes entering the node are hidden inside it like a solid object.
@@ -1415,14 +1086,7 @@ function Graph({
           float ndcZ = (vProjZ.x * zs + vProjZ.y) / (-zs);
           gl_FragDepthEXT = ndcZ * 0.5 + 0.5;
         #endif
-        vec3 L = normalize(vec3(-0.45, 0.7, 0.55));
-        float lam = max(dot(n, L), 0.0);
-        vec3 c = color;
-        c = mix(c, vec3(1.0), shading * 0.9 * lam);
-        c = mix(c, vec3(0.0), shading * 0.8 * (1.0 - lam));
-
-        gl_FragColor = vec4(c, opacity * alpha);
-
+        gl_FragColor = vec4(c, opacity);
         #include <fog_fragment>
       }
     `;
@@ -1435,7 +1099,11 @@ function Graph({
             {
                 color: { value: new THREE.Color() },
                 opacity: { value: 1.0 },
-                shading: { value: CFG_NODES.shading ?? 0.3 }
+                lineWidth: { value: 1 },
+                meridians: { value: CFG_NODES.meridians ?? 4 },
+                parallels: { value: CFG_NODES.parallels ?? 8 },
+                gridOpacity: { value: CFG_NODES.gridOpacity ?? 0.65 },
+                tint: { value: 0 },
             }
         ]),
         vertexShader,
@@ -1443,7 +1111,7 @@ function Graph({
         transparent: true,
         depthWrite: false,
         fog: true,
-        extensions: { fragDepth: true }
+        extensions: { fragDepth: true, derivatives: true }
       });
       const s = new THREE.Mesh(geo, mat);
       // Ensure nodes render AFTER edges
@@ -1454,6 +1122,8 @@ function Graph({
     while (sprites.length > graph.nodes.length) {
       const s = sprites.pop();
       spriteGroup.remove(s);
+      s.geometry.dispose();
+      s.material.dispose();
     }
   }, [graph]);
 
@@ -1569,14 +1239,33 @@ function Graph({
         }
         
         const v = qApply(s.q, [p.x * sc + wox, p.y * sc + woy, p.z * sc + woz]);
+        // Render-only displacement leaves drag coordinates and layout intact.
+        if (s.kick?.index === i) {
+          const phase = (now - s.kick.start) / Math.max(1, MOTION.kickMs ?? 360);
+          if (phase >= 1 || reducedMotion.matches || s.nodeDrag) s.kick = null;
+          else v[1] += (MOTION.kickDistance ?? 9) * Math.sin(phase * Math.PI * 2) * (1 - phase) ** 2;
+        }
         vArray.push(v);
         if (v[2] < minZ) minZ = v[2];
         if (v[2] > maxZ) maxZ = v[2];
       }
 
+      separateNodes(vArray, graph.nodes, s.offsets, t.camera.position.z, dt, s.nodeDrag?.idx);
       const zRange = Math.max(1, maxZ - minZ);
-      t.camera.fov = (CFG_SCENE.cameraFov ?? 45) / zoom;
-      t.camera.updateProjectionMatrix();
+      // Reserve space on narrow desktops for the left-hand controls.
+      const { camera } = t;
+      const { width, height } = t.renderer.domElement;
+      const cssWidth = width / t.renderer.getPixelRatio();
+      const cssHeight = height / t.renderer.getPixelRatio();
+      const clearance = CFG_LAYOUT.panelClearance ?? 275;
+      const inset = !aside && cssWidth > 640 && cssHeight > 0
+        ? Math.min(cssWidth * 0.28, clearance, Math.max(0, clearance * 2 + cssHeight * 0.82 - cssWidth))
+        : 0;
+      camera.zoom = CFG_SCENE.fitPortrait ? Math.min(1, (cssWidth - inset) / Math.max(1, cssHeight)) : 1;
+      camera.fov = (CFG_SCENE.cameraFov ?? 45) / zoom;
+      if (inset) camera.setViewOffset(cssWidth, cssHeight, -inset / 2, 0, cssWidth, cssHeight);
+      else if (camera.view?.enabled) camera.clearViewOffset();
+      else camera.updateProjectionMatrix();
 
       for (let i = 0; i < N; i++) {
         const v = vArray[i];
@@ -1600,9 +1289,16 @@ function Graph({
             else if (!isClickable) fill = palette.filler;
             else fill = palette.node;
 
-            const baseR = (CFG_NODES.baseRadius ?? 26.4)
-              * (isHoverThis ? (CFG_NODES.hoverScale ?? 1.45) : 1.0)
-              * (!isClickable ? (CFG_NODES.fillerScale ?? 0.78) : 1.0);
+            const lag = MOTION.hoverMs ?? 55;
+            const ease = reducedMotion.matches || lag <= 0 ? 1 : 1 - Math.exp(-dt / lag);
+            const amount = sprite.userData.hover ?? 0;
+            const blend = amount + ((isHoverThis ? 1 : 0) - amount) * ease;
+            sprite.userData.hover = blend;
+            const uniforms = sprite.material.uniforms;
+            uniforms.lineWidth.value = (CFG_NODES.lineWidth ?? 1) * t.renderer.getPixelRatio()
+              * t.ss;
+            uniforms.tint.value = serState !== "S" ? 0.48 : blend * (CFG_NODES.hoverTint ?? 0.14);
+            const baseR = nodeDiameter(graph.nodes[i]);
             sprite.scale.set(baseR, baseR, 1);
 
             // Keep opacity 1.0 unless cut so the core is opaque and occludes edges.
@@ -1616,7 +1312,7 @@ function Graph({
             sprite.material.depthWrite = !isCut;
 
             projected.push({
-                i, n: graph.nodes[i],
+                i, n: graph.nodes[i], diameter: baseR,
                 px: v[0], py: v[1], z: v[2],
                 isHoverThis,
                 label: graph.nodes[i].label,
@@ -1652,7 +1348,7 @@ function Graph({
           dir.set(dx/dist, dy/dist, dz/dist);
           dummy.quaternion.setFromUnitVectors(up, dir);
 
-          const radius = (type === 2 ? (CFG_NODES.hoverEdgeThickness ?? 1.5) : (CFG_NODES.edgeThickness ?? 0.8)) * zoom;
+          const radius = CFG_NODES.edgeThickness ?? 4.4;
           dummy.scale.set(radius, dist, radius);
           dummy.updateMatrix();
 
@@ -1668,6 +1364,8 @@ function Graph({
           }
       };
 
+      t.hoverMat.uniforms.color.value.setHex(!cutMode && projected[hover]?.isExternal
+        ? palette.hoverExt : palette.hoverInt);
       for (let ei = 0; !hideEdges && ei < graph.edges.length; ei++) {
         const [a, b] = graph.edges[ei];
         if (!projected[a] || !projected[b]) continue;
@@ -1678,7 +1376,8 @@ function Graph({
         const pa = projected[a];
         const pb = projected[b];
         
-        const type = isHoverEdge ? 2 : (isCut ? 1 : 0);
+        const connected = CFG_NODES.highlightLinks && (pa.isHoverThis || pb.isHoverThis);
+        const type = isHoverEdge ? 2 : isCut ? 1 : connected ? 2 : 0;
 
         if (curveStrength > 0.001) {
             const mx = (pa.px + pb.px) / 2;
@@ -1726,17 +1425,21 @@ function Graph({
              const sy = (vec.y * -.5 + .5) * h;
              
              // Dynamically calculate the node's pixel radius on screen
-             const worldRadius = ((CFG_NODES.baseRadius ?? 26.4) * (CFG_NODES.hoverScale ?? 1.45)) / 2;
+             const worldRadius = hoveredProj.diameter / 2;
              const vecRight = new THREE.Vector3(hoveredProj.px + worldRadius, hoveredProj.py, hoveredProj.z).project(t.camera);
              const sxRight = (vecRight.x * .5 + .5) * w;
              const pixelRadius = Math.abs(sxRight - sx);
              
              const col = hoveredProj.isExternal ? (dark ? "#5b9eff" : "#004992") : "#F53A61";
-             tooltipRef.current.style.display = "block";
-             tooltipRef.current.style.left = (sx + pixelRadius + 10) + "px";
-             tooltipRef.current.style.top = sy + "px";
-             tooltipRef.current.style.color = col;
-             tooltipRef.current.innerText = hoveredProj.label;
+             const label = tooltipRef.current;
+             if (label.textContent !== hoveredProj.label) label.textContent = hoveredProj.label;
+             label.style.display = "block";
+             label.style.color = col;
+             const right = sx + pixelRadius + 8;
+             const left = sx - pixelRadius - 8 - label.offsetWidth;
+             const x = right + label.offsetWidth < w - 8 ? right : left;
+             label.style.left = Math.max(8, x) + "px";
+             label.style.top = Math.max(20, Math.min(h - 20, sy)) + "px";
          } else {
              tooltipRef.current.style.display = "none";
          }
@@ -1778,15 +1481,16 @@ function Graph({
       
       const raycaster = new THREE.Raycaster();
       raycaster.setFromCamera(mouse, t.camera);
-      raycaster.params.Line.threshold = 4 / zoom; 
 
-      const intersects = raycaster.intersectObjects(t.spriteGroup.children, true);
+
+      // Hit only the visible discs, excluding billboard corners and link meshes.
+      const intersects = raycaster.intersectObjects(t.sprites, false);
       
       let hitNode = null;
       let hitEdge = null;
 
       if (intersects.length > 0) {
-          const spriteInt = intersects.find(i => i.object.type === "Mesh");
+          const spriteInt = intersects.find(i => (i.uv.x - 0.5) ** 2 + (i.uv.y - 0.5) ** 2 <= 0.25);
           if (spriteInt) {
               const idx = t.sprites.indexOf(spriteInt.object);
               if (idx !== -1) hitNode = idx;
@@ -1854,7 +1558,8 @@ function Graph({
     if (hitNode != null && !cutMode) {
       const pos = posRef.current[hitNode];
       const v = qApply(s.q, [pos.x, pos.y, pos.z]);
-      s.nodeDrag = { idx: hitNode, vz: v[2] };
+      const visible = s.projected[hitNode];
+      s.nodeDrag = { idx: hitNode, vx: visible?.px ?? v[0], vy: visible?.py ?? v[1], vz: v[2] };
     } else {
       s.rotating = true;
     }
@@ -1873,15 +1578,13 @@ function Graph({
       const t = threeRef.current;
       if(!t) return;
       const rect = wrapRef.current.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
-      const cx = rect.width/2, cy = rect.height/2;
-      const camZ = CFG_SCENE.cameraZ ?? 800;
+      // Preserve the initial grip point at any zoom and viewport size.
+      const distance = t.camera.position.z - s.nodeDrag.vz;
+      const unitsPerPixel = 2 * distance * Math.tan(t.camera.fov * Math.PI / 360) / (rect.height * t.camera.zoom);
+      s.offsets[s.nodeDrag.idx] = [0, 0];
+      const newVx = s.nodeDrag.vx + (e.clientX - s.dragStartX) * unitsPerPixel;
+      const newVy = s.nodeDrag.vy - (e.clientY - s.dragStartY) * unitsPerPixel;
 
-      const persp = camZ / (camZ - s.nodeDrag.vz * zoom);
-      const newVx = (x - cx) / (persp * zoom);
-      const newVy = -(y - cy) / (persp * zoom); 
-      
       const qInv = qConj(s.q);
       const worldNew = qApply(qInv, [newVx, newVy, s.nodeDrag.vz]);
       posRef.current[s.nodeDrag.idx] = { x: worldNew[0], y: worldNew[1], z: worldNew[2] };
@@ -1918,7 +1621,7 @@ function Graph({
     const dx = e.clientX - s.dragStartX;
     const dy = e.clientY - s.dragStartY;
     const moved = Math.hypot(dx, dy);
-    if (moved >= 5) return;
+    if (moved >= 5 || e.type === "pointercancel") return;
 
     const { hitNode, hitEdge } = getHit(e);
 
@@ -1941,6 +1644,7 @@ function Graph({
     if (hitNode != null) {
       const node = graph.nodes[hitNode];
       if (node.clickable && !s.cutNodes.has(hitNode)) {
+        if (!reducedMotion.matches) s.kick = { index: hitNode, start: performance.now() };
         if (node.kind === "external") {
           if (typeof window !== "undefined" && node.href) {
             window.open(node.href, "_blank", "noopener,noreferrer");
@@ -1979,4 +1683,5 @@ function Graph({
   );
 }
 
+Graph.minimumNodes = posts => buildNodeList(0, posts).length;
 window.Graph = Graph;

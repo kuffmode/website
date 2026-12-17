@@ -90,31 +90,6 @@ function usePage(id, sub) {
   return state;
 }
 
-// ── Parallax dot-grid background ───────────────────────────────────
-function ParallaxBg() {
-  const [m, setM] = React.useState({ x: 0, y: 0 });
-  React.useEffect(() => {
-    const onMove = (e) => {
-      const x = (e.clientX / window.innerWidth - 0.5) * 2;
-      const y = (e.clientY / window.innerHeight - 0.5) * 2;
-      setM({ x, y });
-    };
-    window.addEventListener('mousemove', onMove);
-    return () => window.removeEventListener('mousemove', onMove);
-  }, []);
-  return (
-    <div style={{
-      position: 'absolute', inset: -40,
-      opacity: 0.14, pointerEvents: 'none',
-      transform: `translate(${m.x * -10}px, ${m.y * -10}px)`,
-      transition: 'transform 500ms cubic-bezier(.2,.6,.2,1)',
-      background: `
-        radial-gradient(circle at 1px 1px, #F53A61 0.6px, transparent 1px) 0 0/9px 9px,
-        radial-gradient(circle at 2px 2px, rgba(0,73,146,0.85) 0.6px, transparent 1px) 1.5px 1.5px/9px 9px`
-    }} />
-  );
-}
-
 // ── Page component ──────────────────────────────────────────────────
 function Page({ id, sub, anchor, onNav }) {
   const { loading, meta, html, posts } = usePage(id, sub);
@@ -146,12 +121,12 @@ function Page({ id, sub, anchor, onNav }) {
 
   return (
     <div style={{ position: 'relative', minHeight: '100%' }}>
-      <ParallaxBg />
+      <div className="kf-page-grain" aria-hidden="true" />
       <div style={{ position: 'relative', padding: '120px 56px 64px' }}>
 
         {/* Kicker line */}
         {meta.kicker && (
-          <p className="kf-page-kicker">▦ {meta.kicker}</p>
+          <p className="kf-page-kicker">● {meta.kicker}</p>
         )}
 
         {/* Title */}
@@ -239,7 +214,7 @@ function Page({ id, sub, anchor, onNav }) {
                   fontFamily: 'var(--font-text)', fontSize: 18,
                   color: '#F53A61', textDecoration: 'none'
                 }}>
-                  <span style={{ marginRight: '.5em', fontSize: '.85em' }}>▦</span>
+                  <span style={{ marginRight: '.5em', fontSize: '.85em' }}>●</span>
                   {post.title}
                 </a>
               </li>
